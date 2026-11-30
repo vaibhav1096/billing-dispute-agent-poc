@@ -1,0 +1,36 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Terraform
+.terraform/
+*.tfstate*
+*.tfvars
+!*.tfvars.example
+.terraform.lock.hcl
+
+# Local non-secret env & credentials (never commit secrets or SA JSON keys)
+.env
+.env.*
+!.env.example
+*credentials*.json
+*service-account*.json
+
+# Eval raw traces & local artifacts
+eval_outputs/raw_traces/
+
+# Local build instructions (never commit)
+build_recipe.md
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

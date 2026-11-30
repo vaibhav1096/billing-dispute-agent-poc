@@ -1,0 +1,40 @@
+[project]
+name = "billing-dispute-agent-poc"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fpdf2>=2.9.0",
+    "google-adk>=2.15.1",
+    "google-cloud-aiplatform>=2.10.0",
+    "google-cloud-bigquery>=3.47.0",
+    "google-cloud-bigquery-storage>=2.43.0",
+    "google-cloud-dlp>=3.40.0",
+    "google-cloud-modelarmor>=0.7.5",
+    "google-cloud-secret-manager>=2.32.0",
+    "google-genai>=2.34.0",
+    "opentelemetry-exporter-gcp-trace>=1.15.0",
+    "opentelemetry-sdk>=1.45.2",
+    "pyarrow>=26.0.1",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.3",
+    "python-dotenv>=1.2.4",
+    "structlog>=26.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

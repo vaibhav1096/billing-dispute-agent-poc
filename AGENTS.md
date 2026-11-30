@@ -1,0 +1,12 @@
+# Project Rules: billing-dispute-agent-poc
+- Use `uv` for Python deps and commands (`uv run pytest`, `uv run adk eval`) to match `pyproject.toml`/`uv.lock`.
+- Synthetic data only. Never commit secrets, `.env` files, SA JSON keys, or real project IDs.
+- Store app secrets in Secret Manager only (use ADC/attached SA for GCP APIs; `.env` is non-secret config only).
+- Verify installed `google-adk` and GCP SDK signatures before writing imports.
+- Every tool needs descriptive verb-noun names, Pydantic input/output schemas, full docstrings, and guided error recovery messages.
+- Use `structlog` JSON logging only (no `print()` in `app/`). Never log raw PII.
+- Keep `main` strictly production-grade; store naive baseline code only on git tag `v0-naive-baseline`.
+- Zero-idle-cost only: NEVER create Cloud SQL, AlloyDB, GKE, GCE/Workbench VMs, or dedicated Vertex AI Vector Search endpoints; use SQLite/Firestore/`VertexAiSessionService` and BigQuery on-demand/local index.
+- Cloud Run MUST set `min_instance_count = 0` and `max_instance_count = 2`; keep `ContextCacheConfig` `ttl_seconds <= 600`.
+- Run offline deterministic tests (`uv run pytest`, $0 LLM calls) before live `adk eval` passes; include `scripts/check_idle_resources.sh` and `scripts/teardown.sh` in M3.
+- STOP and wait for explicit user approval after finishing and verifying each milestone (`M0`-`M4`).
