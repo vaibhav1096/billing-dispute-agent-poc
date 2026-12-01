@@ -26,6 +26,7 @@ build/
 
 # Eval raw traces & local artifacts
 eval_outputs/raw_traces/
+.adk_sessions.db*
 
 # Local build instructions (never commit)
 build_recipe.md
