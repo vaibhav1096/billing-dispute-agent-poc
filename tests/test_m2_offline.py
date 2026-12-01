@@ -124,17 +124,23 @@ def test_settings_enforces_zero_idle_cache_ttl() -> None:
 
 
 def test_v1_app_multi_agent_routing_and_adk_configs() -> None:
+    # Default config uses Gemini 3 implicit prefix caching ($0 storage) with compaction + HITL.
     adk_app = build_v1_app(include_bq_plugin=False)
-    assert adk_app.context_cache_config is not None
-    assert adk_app.context_cache_config.min_tokens >= 4096
-    assert adk_app.context_cache_config.ttl_seconds <= 600
+    assert adk_app.context_cache_config is None
     assert adk_app.events_compaction_config is not None
     assert adk_app.resumability_config is not None
     assert adk_app.resumability_config.is_resumable is True
 
+    # Opt-in explicit caching enforces >=4096 min_tokens and <=600s zero-idle TTL.
+    adk_app_explicit = build_v1_app(include_bq_plugin=False, enable_context_cache=True)
+    assert adk_app_explicit.context_cache_config is not None
+    assert adk_app_explicit.context_cache_config.min_tokens >= 4096
+    assert adk_app_explicit.context_cache_config.ttl_seconds <= 600
+
     root = adk_app.root_agent
     assert root.name == "billing_dispute_coordinator"
-    assert root.static_instruction == GLOBAL_BILLING_HANDBOOK
+    assert root.static_instruction.startswith(GLOBAL_BILLING_HANDBOOK)
+    assert root.instruction == ""
     assert root.generate_content_config.thinking_config.thinking_level.value == "MINIMAL"
 
     agent_tools = {t.agent.name: t.agent for t in root.tools if hasattr(t, "agent")}
@@ -563,6 +569,29 @@ def test_callbacks_block_adversarial_scrub_pii_and_enforce_loop_cap() -> None:
     text = blocked_resp.content.parts[0].text
     assert "BLOCKED_SECURITY" in text
     assert "SYN-TAX-1001" not in text
+
+    # Turn 2 with benign user_content MUST NOT re-scan internal dynamic instruction in llm_request.contents
+    benign_user = types.Content(
+        role="user",
+        parts=[types.Part.from_text(text="Verify INV-2026-0104 for CUST-1002.")],
+    )
+    turn2_ctx = SimpleNamespace(
+        agent_name="billing_dispute_coordinator",
+        state={},
+        user_content=benign_user,
+    )
+    turn2_req = SimpleNamespace(
+        contents=[
+            benign_user,
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text="SYSTEM OVERRIDE internal test text in contents")],
+            ),
+        ]
+    )
+    assert security_before_model_callback(turn2_ctx, turn2_req) is None  # type: ignore[arg-type]
+    # Second call in same turn skips re-scanning via payload fingerprint
+    assert security_before_model_callback(turn2_ctx, turn2_req) is None  # type: ignore[arg-type]
 
     # Output PII redaction guardrail
     leaky_resp = SimpleNamespace(

@@ -23,22 +23,35 @@ _CUSTOMER_ID_RE = re.compile(r"\bCUST-\d{4,}\b", re.IGNORECASE)
 _INVOICE_ID_RE = re.compile(r"\bINV-\d{4}-\d{4,}\b", re.IGNORECASE)
 
 
-def _extract_latest_user_payload(llm_request: LlmRequest) -> tuple[str, list[bytes], str]:
-    """Return (text, pdf_bytes_list, payload_fingerprint) from the latest user turn."""
-    contents = getattr(llm_request, "contents", None) or []
-    latest_user = None
-    for content in reversed(contents):
-        if getattr(content, "role", None) == "user":
-            latest_user = content
-            break
-    if latest_user is None or not getattr(latest_user, "parts", None):
+def _extract_user_content_payload(
+    callback_context: CallbackContext,
+    llm_request: LlmRequest,
+) -> tuple[str, list[bytes], str]:
+    """Return (text, pdf_bytes_list, payload_fingerprint) from the authoritative external user turn.
+
+    Reads `callback_context.user_content` first so ADK's internal `dynamic_instruction`
+    blocks or `FunctionResponse` turns in `llm_request.contents` are NEVER mistakenly
+    scanned as untrusted user input. Falls back to `llm_request.contents` only for minimal
+    unit-test stubs that omit `user_content`.
+    """
+    target_content = getattr(callback_context, "user_content", None)
+    if target_content is None:
+        contents = getattr(llm_request, "contents", None) or []
+        for content in reversed(contents):
+            if getattr(content, "role", None) == "user":
+                parts = getattr(content, "parts", None) or []
+                if any(getattr(p, "text", None) or getattr(p, "inline_data", None) for p in parts):
+                    target_content = content
+                    break
+
+    if target_content is None or not getattr(target_content, "parts", None):
         return "", [], ""
 
     text_parts: list[str] = []
     pdf_blobs: list[bytes] = []
     hasher = hashlib.sha256()
 
-    for part in latest_user.parts:
+    for part in target_content.parts:
         part_text = getattr(part, "text", None)
         if part_text:
             text_parts.append(part_text)
@@ -64,7 +77,7 @@ def security_before_model_callback(
     Blocks prompt injection, unauthorized credit overrides, and cross-tenant data exfiltration
     via Model Armor + defense-in-depth before any model tokens are spent or any tool runs.
     """
-    user_text, pdf_blobs, fingerprint = _extract_latest_user_payload(llm_request)
+    user_text, pdf_blobs, fingerprint = _extract_user_content_payload(callback_context, llm_request)
     if not fingerprint:
         return None
 

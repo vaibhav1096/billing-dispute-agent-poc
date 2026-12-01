@@ -63,7 +63,12 @@ class Settings(BaseSettings):
     # Local Layer 2 policy corpus directory.
     policies_dir: Path = Field(default=REPO_ROOT / "data" / "policies", alias="POLICIES_DIR")
 
-    # Feature flags (allow clean offline deterministic testing).
+    # Feature flags (allow clean offline deterministic testing & zero-idle defaults).
+    # Default to Gemini 3 implicit prefix caching ($0 storage, zero orphan caches);
+    # opt in to explicit ContextCacheConfig via env var for long multi-turn sessions.
+    enable_explicit_context_cache: bool = Field(
+        default=False, alias="ENABLE_EXPLICIT_CONTEXT_CACHE"
+    )
     enable_model_armor: bool = Field(default=True, alias="ENABLE_MODEL_ARMOR")
     enable_cloud_trace: bool = Field(default=False, alias="ENABLE_CLOUD_TRACE")
     enable_bq_analytics_plugin: bool = Field(default=False, alias="ENABLE_BQ_ANALYTICS_PLUGIN")

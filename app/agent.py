@@ -200,8 +200,10 @@ def build_coordinator_agent() -> LlmAgent:
             "multi-clause adjudication, Model Armor guardrails, and >$500 HITL credit approval."
         ),
         # Layer 1 Static Context Cache prefix (>= 4,096 tokens, zero dynamic variables).
-        static_instruction=GLOBAL_BILLING_HANDBOOK,
-        instruction=routing_instruction,
+        # Keeping both the handbook and static routing rules inside static_instruction ensures
+        # 100% of coordinator instructions stay in the cacheable system_instruction prefix.
+        static_instruction=f"{GLOBAL_BILLING_HANDBOOK}\n\n## 10. Operational Routing Rules\n{routing_instruction}",
+        instruction="",
         tools=[
             verify_three_way_match,
             lookup_invoice_summary,
@@ -227,9 +229,9 @@ def build_persistent_session_service(db_path: str | None = None) -> SqliteSessio
 
 def build_v1_app(
     include_bq_plugin: bool | None = None,
-    enable_context_cache: bool = True,
+    enable_context_cache: bool | None = None,
 ) -> App:
-    """Build the production v1 ADK App with ContextCacheConfig, compaction, and HITL resumability."""
+    """Build the production v1 ADK App with implicit-by-default caching, compaction, and HITL."""
     settings = get_settings()
     configure_tracing()
 
@@ -260,13 +262,18 @@ def build_v1_app(
 
     coordinator = build_coordinator_agent()
 
+    use_explicit_cache = (
+        enable_context_cache
+        if enable_context_cache is not None
+        else settings.enable_explicit_context_cache
+    )
     cache_cfg = (
         ContextCacheConfig(
             min_tokens=settings.context_cache_min_tokens,
             ttl_seconds=settings.context_cache_ttl_seconds,
             cache_intervals=settings.context_cache_intervals,
         )
-        if enable_context_cache
+        if use_explicit_cache
         else None
     )
 
