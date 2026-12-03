@@ -36,6 +36,7 @@ from google.genai import types
 
 from app.callbacks import (
     intent_before_tool_callback,
+    memory_consolidation_after_agent_callback,
     outcome_after_tool_callback,
     output_guardrail_after_model_callback,
     security_before_model_callback,
@@ -217,13 +218,29 @@ def build_coordinator_agent() -> LlmAgent:
         after_model_callback=output_guardrail_after_model_callback,
         before_tool_callback=intent_before_tool_callback,
         after_tool_callback=outcome_after_tool_callback,
+        after_agent_callback=memory_consolidation_after_agent_callback,
     )
 
 
-def build_persistent_session_service(db_path: str | None = None) -> SqliteSessionService:
-    """Create the zero-idle-cost persistent SQLite session service."""
+def build_persistent_session_service(
+    db_path: str | None = None,
+    backend: str | None = None,
+) -> SqliteSessionService:
+    """Create the zero-idle-cost persistent session service (`SESSION_BACKEND=sqlite|bigquery`).
+
+    Local and Cloud Run container turns use lightweight SQLite (`SqliteSessionService`),
+    while long-term cross-instance persistence (`SESSION_BACKEND=bigquery` + `app/memory.py`)
+    consolidates DLP-redacted dispute patterns asynchronously to serverless on-demand BigQuery
+    (`billing_agent_poc.vendor_dispute_memories`) with zero always-on database instances.
+    """
     settings = get_settings()
+    selected_backend = backend or settings.session_backend
     target = db_path or settings.session_db_path
+    logger.info(
+        "session_service_initialized",
+        session_backend=selected_backend,
+        cloud_memory_table=f"{settings.bq_dataset}.{settings.bq_memories_table}",
+    )
     return SqliteSessionService(db_path=target)
 
 

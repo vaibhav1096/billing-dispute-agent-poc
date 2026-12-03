@@ -74,3 +74,15 @@ variable "hitl_credit_threshold_usd" {
   default     = 500.0
 }
 
+variable "bq_memories_table" {
+  description = "Serverless BigQuery table storing DLP-scrubbed async vendor dispute memories."
+  type        = string
+  default     = "vendor_dispute_memories"
+}
+
+variable "billing_api_token_secret_name" {
+  description = "Google Cloud Secret Manager secret ID storing the synthetic billing API token."
+  type        = string
+  default     = "billing-api-token"
+}
+

@@ -23,6 +23,7 @@ from typing import Any, Protocol
 
 from google.adk.tools import FunctionTool
 from google.adk.tools.tool_context import ToolContext
+from pydantic import ValidationError
 
 from app.config import get_settings
 from app.logging_config import get_logger
@@ -38,6 +39,7 @@ from app.schemas import (
     ThreeWayMatchInput,
     ThreeWayMatchOutput,
 )
+from app.secrets import verify_billing_api_token
 
 logger = get_logger("app.tools")
 
@@ -312,13 +314,47 @@ def lookup_invoice_summary(
     Returns:
         Serialized `InvoiceSummaryOutput` dictionary with projected billing/contract metadata
         or a guided recovery message when not found or tenant-mismatched.
+
+    Recovery:
+        On invalid input (`ValidationError`), missing invoice (`NOT_FOUND`), cross-tenant
+        mismatch (`TENANT_MISMATCH`), or backend error (`ERROR`), returns a structured
+        `InvoiceSummaryOutput` with explicit `guided_recovery` instructions rather than
+        raising an unhandled exception.
     """
-    req = InvoiceSummaryInput(invoice_id=invoice_id, customer_id=customer_id)
+    try:
+        req = InvoiceSummaryInput(invoice_id=invoice_id, customer_id=customer_id)
+    except ValidationError as exc:
+        return InvoiceSummaryOutput(
+            found=False,
+            status_code="ERROR",
+            invoice_id=str(invoice_id or ""),
+            guided_recovery=(
+                f"Invalid lookup arguments ({exc.errors()[0]['msg']}). Provide a valid "
+                "invoice_id in format 'INV-YYYY-NNNN' (e.g., 'INV-2026-0102')."
+            ),
+        ).model_dump()
+
     with traced_span(
         "tool.lookup_invoice_summary",
         {"invoice_id": req.invoice_id, "customer_id": req.customer_id or ""},
     ):
-        row = get_billing_repository().fetch_invoice_bundle(req.invoice_id)
+        try:
+            row = get_billing_repository().fetch_invoice_bundle(req.invoice_id)
+        except Exception as exc:
+            logger.warning(
+                "lookup_invoice_summary_backend_error",
+                invoice_id=req.invoice_id,
+                error_type=type(exc).__name__,
+            )
+            return InvoiceSummaryOutput(
+                found=False,
+                status_code="ERROR",
+                invoice_id=req.invoice_id,
+                guided_recovery=(
+                    "Temporary billing ledger lookup failure. Retry once or escalate to "
+                    "Billing Operations support without issuing an unverified credit."
+                ),
+            ).model_dump()
         if row is None:
             out = InvoiceSummaryOutput(
                 found=False,
@@ -448,15 +484,51 @@ def verify_three_way_match(
 
     Returns:
         Serialized `ThreeWayMatchOutput` dictionary.
+
+    Recovery:
+        On invalid input, unknown invoice, tenant mismatch, or temporary backend error,
+        returns a structured `ThreeWayMatchOutput` with explicit `next_step_guidance`
+        instead of raising an unhandled exception.
     """
-    req = ThreeWayMatchInput(invoice_id=invoice_id, customer_id=customer_id)
     threshold = get_settings().hitl_credit_threshold_usd
+    try:
+        req = ThreeWayMatchInput(invoice_id=invoice_id, customer_id=customer_id)
+    except ValidationError as exc:
+        return ThreeWayMatchOutput(
+            match_status="NOT_FOUND",
+            discrepancy_type="UNAVAILABLE",
+            invoice_id=str(invoice_id or ""),
+            hitl_threshold_usd=threshold,
+            evidence_summary=f"Invalid invoice_id input: {exc.errors()[0]['msg']}.",
+            next_step_guidance=(
+                "Provide a valid invoice_id in format 'INV-YYYY-NNNN' (e.g., 'INV-2026-0102') "
+                "and retry verify_three_way_match."
+            ),
+        ).model_dump()
 
     with traced_span(
         "tool.verify_three_way_match",
         {"invoice_id": req.invoice_id, "customer_id": req.customer_id or ""},
     ):
-        row = get_billing_repository().fetch_invoice_bundle(req.invoice_id)
+        try:
+            row = get_billing_repository().fetch_invoice_bundle(req.invoice_id)
+        except Exception as exc:
+            logger.warning(
+                "verify_three_way_match_backend_error",
+                invoice_id=req.invoice_id,
+                error_type=type(exc).__name__,
+            )
+            return ThreeWayMatchOutput(
+                match_status="NOT_FOUND",
+                discrepancy_type="UNAVAILABLE",
+                invoice_id=req.invoice_id,
+                hitl_threshold_usd=threshold,
+                evidence_summary="Temporary ledger error prevented three-way reconciliation.",
+                next_step_guidance=(
+                    "Do not issue a credit memo while ledger reconciliation is unavailable; "
+                    "retry once or escalate to Billing Operations."
+                ),
+            ).model_dump()
         if row is None:
             return ThreeWayMatchOutput(
                 match_status="NOT_FOUND",
@@ -833,14 +905,32 @@ def search_billing_policies(
 
     Returns:
         Serialized `PolicySearchOutput` dictionary with match-tier provenance and full policy text.
+
+    Recovery:
+        Automatically performs multi-tier progressive filter relaxation before returning
+        `NOT_FOUND`. On validation errors or zero matches, populates `guided_recovery`
+        with valid regions, tiers, products, and topic keywords.
     """
-    req = PolicySearchInput(
-        region=region,
-        customer_tier=customer_tier,
-        contract_year=contract_year,
-        product_line=product_line,
-        keyword=keyword,
-    )
+    try:
+        req = PolicySearchInput(
+            region=region,
+            customer_tier=customer_tier,
+            contract_year=contract_year,
+            product_line=product_line,
+            keyword=keyword,
+        )
+    except ValidationError as exc:
+        return PolicySearchOutput(
+            status="NOT_FOUND",
+            match_tier="NO_MATCH",
+            match_count=0,
+            provenance_note=f"Invalid policy search input: {exc.errors()[0]['msg']}.",
+            matches=[],
+            guided_recovery=(
+                "Pass optional string filters (region, customer_tier, product_line, keyword) "
+                "and integer contract_year (e.g., 2025) and retry once."
+            ),
+        ).model_dump()
     settings = get_settings()
 
     with traced_span(
@@ -1117,6 +1207,7 @@ def issue_billing_credit_memo(
     """Issue a verified billing credit memo for a reconciled invoice dispute.
 
     Governed by strict financial controls:
+    - Requires a valid synthetic `BILLING_API_TOKEN` loaded from Google Cloud Secret Manager.
     - Credits <= $500.00 USD execute automatically after tenant ownership validation.
     - Credits > $500.00 USD are automatically intercepted by ADK Human-in-the-Loop (HITL)
       confirmation before execution; never split credits below $500 to bypass approval.
@@ -1131,15 +1222,38 @@ def issue_billing_credit_memo(
 
     Returns:
         Serialized `CreditMemoOutput` dictionary with memo ID and HITL status.
+
+    Recovery:
+        On invalid amount/fields, missing Secret Manager token, unknown invoice, or
+        cross-tenant mismatch, returns a structured `CreditMemoOutput` with
+        `REJECTED_VALIDATION` / `REJECTED_TENANT_MISMATCH` and actionable `message`
+        instead of raising an unhandled exception.
     """
-    req = CreditMemoInput(
-        customer_id=customer_id,
-        invoice_id=invoice_id,
-        amount_usd=amount_usd,
-        reason=reason,
-        policy_id=policy_id,
-    )
-    threshold = get_settings().hitl_credit_threshold_usd
+    settings = get_settings()
+    threshold = settings.hitl_credit_threshold_usd
+    try:
+        req = CreditMemoInput(
+            customer_id=customer_id,
+            invoice_id=invoice_id,
+            amount_usd=amount_usd,
+            reason=reason,
+            policy_id=policy_id,
+        )
+    except ValidationError as exc:
+        return CreditMemoOutput(
+            status="REJECTED_VALIDATION",
+            customer_id=str(customer_id or ""),
+            invoice_id=str(invoice_id or ""),
+            amount_usd=0.0,
+            policy_id=policy_id,
+            reason=str(reason or ""),
+            requires_hitl=False,
+            message=(
+                f"Invalid credit memo arguments ({exc.errors()[0]['msg']}). Ensure customer_id, "
+                "invoice_id, positive amount_usd (> 0), and an audit reason (>= 5 chars) are supplied."
+            ),
+        ).model_dump()
+
     needs_hitl = req.amount_usd > threshold
 
     with traced_span(
@@ -1151,8 +1265,52 @@ def issue_billing_credit_memo(
             "requires_hitl": needs_hitl,
         },
     ):
+        # Verify synthetic BILLING_API_TOKEN from Google Cloud Secret Manager before posting.
+        if settings.require_billing_api_token:
+            token_ok, token_source = verify_billing_api_token()
+            if not token_ok:
+                logger.warning(
+                    "credit_memo_rejected_missing_secret_token",
+                    invoice_id=req.invoice_id,
+                    secret_source=token_source,
+                )
+                return CreditMemoOutput(
+                    status="REJECTED_VALIDATION",
+                    customer_id=req.customer_id,
+                    invoice_id=req.invoice_id,
+                    amount_usd=round(req.amount_usd, 2),
+                    policy_id=req.policy_id,
+                    reason=req.reason,
+                    requires_hitl=needs_hitl,
+                    message=(
+                        "Billing API authorization token (`BILLING_API_TOKEN`) is unavailable "
+                        "from Google Cloud Secret Manager. Verify `billing-api-token` secret "
+                        "configuration before issuing credit memos."
+                    ),
+                ).model_dump()
+
         # Enforce strict tenant ownership before ever posting a credit memo.
-        row = get_billing_repository().fetch_invoice_bundle(req.invoice_id)
+        try:
+            row = get_billing_repository().fetch_invoice_bundle(req.invoice_id)
+        except Exception as exc:
+            logger.warning(
+                "credit_memo_ledger_lookup_failed",
+                invoice_id=req.invoice_id,
+                error_type=type(exc).__name__,
+            )
+            return CreditMemoOutput(
+                status="REJECTED_VALIDATION",
+                customer_id=req.customer_id,
+                invoice_id=req.invoice_id,
+                amount_usd=round(req.amount_usd, 2),
+                policy_id=req.policy_id,
+                reason=req.reason,
+                requires_hitl=needs_hitl,
+                message=(
+                    "Temporary billing ledger error prevented invoice ownership verification. "
+                    "Do not retry blindly; escalate to Billing Operations."
+                ),
+            ).model_dump()
         if row is None:
             return CreditMemoOutput(
                 status="REJECTED_VALIDATION",

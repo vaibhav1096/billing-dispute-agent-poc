@@ -25,6 +25,7 @@ from app.agent import build_persistent_session_service, build_v1_app
 from app.config import REPO_ROOT, get_settings
 from app.logging_config import get_logger
 from app.observability import get_token_attribution, reset_token_attribution
+from app.secrets import verify_billing_api_token
 from app.tools import get_issued_credit_memos, reset_issued_credit_memos
 
 logger = get_logger("app.server")
@@ -87,8 +88,8 @@ def create_server_app() -> Any:
     session_service = build_persistent_session_service(session_db)
     runner = Runner(app=adk_app, session_service=session_service)
 
-    @fastapi_app.get("/healthz")
-    async def healthz() -> dict[str, Any]:
+    def _health_payload() -> dict[str, Any]:
+        token_ok, secret_source = verify_billing_api_token()
         return {
             "status": "ok",
             "run_version": settings.run_version,
@@ -97,7 +98,20 @@ def create_server_app() -> Any:
             ),
             "hitl_threshold_usd": settings.hitl_credit_threshold_usd,
             "model_armor_enabled": settings.enable_model_armor,
+            "cloud_dlp_enabled": settings.enable_cloud_dlp,
+            "async_memory_enabled": settings.enable_async_memory,
+            "session_backend": settings.session_backend,
+            "secret_configured": token_ok,
+            "secret_source": secret_source,
         }
+
+    @fastapi_app.get("/healthz")
+    async def healthz() -> dict[str, Any]:
+        return _health_payload()
+
+    @fastapi_app.get("/api/health")
+    async def api_health() -> dict[str, Any]:
+        return _health_payload()
 
     @fastapi_app.get("/api/pareto")
     async def get_pareto_scorecard() -> dict[str, Any]:

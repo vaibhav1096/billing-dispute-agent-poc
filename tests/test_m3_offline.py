@@ -60,6 +60,8 @@ def test_fastapi_server_healthz_and_pareto_routes(monkeypatch, tmp_path: Path) -
     monkeypatch.setenv("SESSION_DB_PATH", str(tmp_path / "test_sessions.db"))
     monkeypatch.setenv("ENABLE_CLOUD_TRACE", "false")
     monkeypatch.setenv("ENABLE_MODEL_ARMOR", "false")
+    monkeypatch.setenv("ENABLE_CLOUD_DLP", "false")
+    monkeypatch.setenv("BILLING_API_TOKEN", "SYN-TEST-TOKEN-M3")
 
     from app.config import reset_settings_cache
     from app.server import create_server_app

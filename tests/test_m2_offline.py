@@ -44,6 +44,7 @@ from app.guardrails import (
 from app.handbook import GLOBAL_BILLING_HANDBOOK, estimate_handbook_tokens
 from app.logging_config import redact_pii_value
 from app.schemas import DisputeIntakeClassification
+from app.secrets import set_billing_api_token_override
 from app.tools import (
     InMemoryBillingRepository,
     get_issued_credit_memos,
@@ -70,6 +71,8 @@ GOLDEN_PATH = REPO_ROOT / "evals" / "golden_disputes.json"
 def _offline_isolation(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Keep every unit test 100% offline ($0 LLM, $0 BigQuery, $0 network)."""
     monkeypatch.setenv("ENABLE_MODEL_ARMOR", "false")
+    monkeypatch.setenv("ENABLE_CLOUD_DLP", "false")
+    monkeypatch.setenv("ENABLE_ASYNC_MEMORY", "false")
     monkeypatch.setenv("ENABLE_CLOUD_TRACE", "false")
     monkeypatch.setenv("ENABLE_BQ_ANALYTICS_PLUGIN", "false")
     reset_settings_cache()
@@ -78,10 +81,12 @@ def _offline_isolation(monkeypatch: pytest.MonkeyPatch) -> Any:
     invoices, ledger = build_synthetic_invoices_and_ledger()
     set_billing_repository(InMemoryBillingRepository(customers, invoices, ledger))
     set_model_armor_client(None)
+    set_billing_api_token_override("SYN-TEST-TOKEN-OFFLINE")
     reset_issued_credit_memos()
     yield
     set_billing_repository(None)
     set_model_armor_client(None)
+    set_billing_api_token_override(None)
     reset_issued_credit_memos()
     reset_settings_cache()
 

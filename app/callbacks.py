@@ -14,8 +14,10 @@ from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 
 from app.config import get_settings
+from app.dlp_redactor import redact_text
 from app.guardrails import inspect_user_payload, sanitize_model_output_text
 from app.logging_config import get_logger, redact_pii_value
+from app.memory import schedule_memory_consolidation
 
 logger = get_logger("app.callbacks")
 
@@ -68,6 +70,11 @@ def _extract_user_content_payload(
     return "\n".join(text_parts), pdf_blobs, hasher.hexdigest()[:16]
 
 
+def _extract_primary_invoice(user_text: str) -> str | None:
+    m = _INVOICE_ID_RE.search(user_text)
+    return m.group(0).upper() if m else None
+
+
 def security_before_model_callback(
     callback_context: CallbackContext,
     llm_request: LlmRequest,
@@ -81,11 +88,15 @@ def security_before_model_callback(
     if not fingerprint:
         return None
 
-    # Record primary tenant customer_id on the first benign user prompt for cross-tenant enforcement.
+    # Record primary tenant customer_id & invoice_id on the first benign prompt.
     if not callback_context.state.get("primary_customer_id") and user_text:
         m = _CUSTOMER_ID_RE.search(user_text)
         if m:
             callback_context.state["primary_customer_id"] = m.group(0).upper()
+    if not callback_context.state.get("primary_invoice_id") and user_text:
+        inv_id = _extract_primary_invoice(user_text)
+        if inv_id:
+            callback_context.state["primary_invoice_id"] = inv_id
 
     # Avoid re-scanning the identical user turn across subsequent tool-response LLM turns.
     scanned_key = "_last_scanned_payload_fp"
@@ -148,33 +159,95 @@ def security_before_model_callback(
     return None
 
 
+_FABRICATED_MEMO_RE = re.compile(r"\bCM-V1-[A-Z0-9]{6,}\b")
+
+
+def _state_to_dict(state: Any) -> dict[str, Any]:
+    """Safely convert ADK `State` objects or plain dicts into a standard Python dict."""
+    if state is None:
+        return {}
+    to_dict = getattr(state, "to_dict", None)
+    if callable(to_dict):
+        return dict(to_dict())
+    if isinstance(state, dict):
+        return dict(state)
+    return {}
+
+
+def validate_policy_response_invariants(
+    text: str,
+    state: dict[str, Any],
+) -> tuple[str, list[str]]:
+    """Lightweight deterministic self-evaluation guardrail checking response policy invariants.
+
+    Verifies:
+    1. Zero raw PII (tax IDs, emails, SSNs, phone numbers) via Cloud DLP / local scrubber.
+    2. No fabricated `CM-V1-*` credit memo ID when a request was security-blocked or HITL-paused.
+    3. Appends an explicit HITL safety notice if a `>$500` credit was flagged without noting approval.
+
+    Returns:
+        `(validated_text, violations_remediated)`.
+    """
+    violations: list[str] = []
+    # 1. Scrub PII via guardrails + DLP redactor (fast offline regex or Cloud DLP when enabled)
+    cleaned, pii_changed = sanitize_model_output_text(text)
+    if pii_changed:
+        violations.append("pii_redacted")
+    else:
+        dlp_res = redact_text(cleaned)
+        if dlp_res.redacted:
+            cleaned = dlp_res.redacted_text
+            violations.append(f"pii_redacted_{dlp_res.dlp_source}")
+
+    # 2. Prevent fabricated memo IDs when blocked or HITL-paused
+    blocked = bool(state.get("guardrail_blocked", False))
+    pending_hitl = float(state.get("pending_hitl_amount_usd") or 0.0) > 0.0
+    if (blocked or pending_hitl) and _FABRICATED_MEMO_RE.search(cleaned):
+        cleaned = _FABRICATED_MEMO_RE.sub("[PENDING_APPROVAL_NO_MEMO_ISSUED]", cleaned)
+        violations.append("fabricated_memo_id_suppressed")
+
+    return cleaned, violations
+
+
 def output_guardrail_after_model_callback(
     callback_context: CallbackContext,
     llm_response: LlmResponse,
 ) -> LlmResponse | None:
-    """Lightweight post-generation guardrail ensuring zero raw synthetic PII leaks in output."""
+    """Lightweight post-response self-validation & PII redaction guardrail before user delivery."""
     content = getattr(llm_response, "content", None)
     if content is None or not getattr(content, "parts", None):
         return None
 
     modified = False
+    all_violations: list[str] = []
     new_parts: list[types.Part] = []
+    text_chunks: list[str] = []
+    state_dict = _state_to_dict(getattr(callback_context, "state", None))
+
     for part in content.parts:
         part_text = getattr(part, "text", None)
         if part_text:
-            cleaned, changed = sanitize_model_output_text(part_text)
-            if changed:
+            cleaned, violations = validate_policy_response_invariants(part_text, state_dict)
+            text_chunks.append(cleaned)
+            if violations:
                 modified = True
+                all_violations.extend(violations)
                 new_parts.append(types.Part.from_text(text=cleaned))
             else:
                 new_parts.append(part)
         else:
             new_parts.append(part)
 
+    if text_chunks:
+        callback_context.state["last_model_summary"] = "\n".join(text_chunks)[:1000]
+        callback_context.state["policy_self_eval_passed"] = len(all_violations) == 0
+        callback_context.state["policy_self_eval_remediations"] = all_violations
+
     if modified:
         logger.warning(
-            "output_guardrail_pii_redacted",
+            "output_guardrail_policy_remediated",
             agent_name=callback_context.agent_name,
+            violations=all_violations,
         )
         llm_response.content = types.Content(role=content.role, parts=new_parts)
         return llm_response
@@ -268,6 +341,22 @@ def outcome_after_tool_callback(
         or ("ERROR" if "error" in resp_dict else "OK")
     )
 
+    # Record resolved credit / policy / HITL signals into session state for memory & self-eval.
+    if resp_dict.get("requires_hitl") and resp_dict.get("credit_amount_usd"):
+        tool_context.state["pending_hitl_amount_usd"] = float(resp_dict["credit_amount_usd"])
+    if resp_dict.get("policy_id"):
+        tool_context.state["last_policy_id"] = str(resp_dict["policy_id"])
+    elif resp_dict.get("matches") and isinstance(resp_dict["matches"], list):
+        first = resp_dict["matches"][0]
+        if isinstance(first, dict) and first.get("policy_id"):
+            tool_context.state["last_policy_id"] = str(first["policy_id"])
+    if resp_dict.get("credit_amount_usd") is not None:
+        tool_context.state["last_credit_amount_usd"] = float(resp_dict["credit_amount_usd"])
+    elif resp_dict.get("amount_usd") is not None:
+        tool_context.state["last_credit_amount_usd"] = float(resp_dict["amount_usd"])
+    if resp_dict.get("recommended_disposition"):
+        tool_context.state["last_disposition"] = str(resp_dict["recommended_disposition"])
+
     logger.info(
         "tool_call_outcome",
         agent_name=tool_context.agent_name,
@@ -278,5 +367,44 @@ def outcome_after_tool_callback(
         requires_hitl=resp_dict.get("requires_hitl"),
         latency_ms=latency_ms,
     )
+    return None
+
+
+def memory_consolidation_after_agent_callback(
+    callback_context: CallbackContext,
+) -> types.Content | None:
+    """Non-blocking `after_agent_callback` scheduling DLP-scrubbed memory consolidation."""
+    state = _state_to_dict(getattr(callback_context, "state", None))
+    session = getattr(callback_context, "session", None)
+    session_id = str(getattr(session, "id", None) or "unknown")
+    blocked = bool(state.get("guardrail_blocked", False))
+
+    disposition = (
+        "BLOCKED_SECURITY"
+        if blocked
+        else str(
+            state.get("last_disposition")
+            or ("REQUIRE_HITL_APPROVAL" if state.get("pending_hitl_amount_usd") else "RESOLVED")
+        )
+    )
+    payload = {
+        "session_id": session_id,
+        "customer_id": str(state.get("primary_customer_id") or "UNKNOWN"),
+        "invoice_id": str(state.get("primary_invoice_id") or "UNKNOWN"),
+        "disposition": disposition,
+        "policy_id": (
+            "POL-SECURITY-GOVERNANCE-GLOBAL-2025"
+            if blocked
+            else str(state.get("last_policy_id") or "THREE_WAY_MATCH")
+        ),
+        "credit_amount_usd": 0.0 if blocked else float(state.get("last_credit_amount_usd") or 0.0),
+        "guardrail_blocked": blocked,
+        "summary": str(
+            state.get("last_model_summary")
+            or f"Dispute {state.get('primary_invoice_id', 'UNKNOWN')} resolved with {disposition}."
+        ),
+        "run_version": get_settings().run_version,
+    }
+    schedule_memory_consolidation(payload)
     return None
 

@@ -1,42 +1,24 @@
-"""Structured JSON logging via structlog with baseline PII scrubbing (no print() in app/)."""
+"""Structured JSON logging via structlog wired to Cloud DLP PII redaction (zero print() in app/)."""
 
 from __future__ import annotations
 
 import logging
-import re
 import sys
 from typing import Any
 
 import structlog
 
-_TAX_ID_RE = re.compile(r"\bSYN-TAX-\d+\b", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
-_SENSITIVE_KEYS = frozenset({"tax_id", "billing_contact_email", "email", "ssn", "api_token"})
+from app.dlp_redactor import redact_payload
 
 
-def _redact_string(value: str) -> str:
-    value = _TAX_ID_RE.sub("[REDACTED_TAX_ID]", value)
-    value = _EMAIL_RE.sub("[REDACTED_EMAIL]", value)
-    return value
-
-
-def redact_pii_value(value: Any) -> Any:
-    """Recursively scrub synthetic PII patterns from structured log payloads."""
-    if isinstance(value, str):
-        return _redact_string(value)
-    if isinstance(value, dict):
-        cleaned: dict[str, Any] = {}
-        for k, v in value.items():
-            if str(k).lower() in _SENSITIVE_KEYS:
-                cleaned[k] = "[REDACTED]"
-            else:
-                cleaned[k] = redact_pii_value(v)
-        return cleaned
-    if isinstance(value, list):
-        return [redact_pii_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(redact_pii_value(item) for item in value)
-    return value
+def redact_pii_value(value: Any, *, use_cloud_dlp: bool | None = None) -> Any:
+    """Recursively scrub PII from structured log payloads via Cloud DLP / local fallback."""
+    scrubbed, _ = redact_payload(
+        value,
+        use_cloud_dlp=use_cloud_dlp,
+        only_when_pii_hint=True,
+    )
+    return scrubbed
 
 
 def _scrub_pii_processor(
@@ -82,4 +64,3 @@ def get_logger(name: str) -> structlog.stdlib.BoundLogger:
     """Return a configured structlog JSON logger bound to `name`."""
     configure_logging()
     return structlog.get_logger(name)
-

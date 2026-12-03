@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -56,9 +57,16 @@ class Settings(BaseSettings):
     context_cache_intervals: int = Field(default=10, alias="CONTEXT_CACHE_INTERVALS")
     max_tool_calls_per_turn: int = Field(default=12, alias="MAX_TOOL_CALLS_PER_TURN")
 
-    # Zero-idle-cost persistent session database path.
+    # Zero-idle-cost persistent session & memory backend settings.
+    # Supports local SQLite (`sqlite`) or serverless on-demand BigQuery (`bigquery`).
+    session_backend: Literal["sqlite", "bigquery"] = Field(
+        default="sqlite", alias="SESSION_BACKEND"
+    )
     session_db_path: str = Field(
         default=str(REPO_ROOT / ".adk_sessions.db"), alias="SESSION_DB_PATH"
+    )
+    bq_memories_table: str = Field(
+        default="vendor_dispute_memories", alias="BQ_MEMORIES_TABLE"
     )
     # Local Layer 2 policy corpus directory.
     policies_dir: Path = Field(default=REPO_ROOT / "data" / "policies", alias="POLICIES_DIR")
@@ -70,8 +78,11 @@ class Settings(BaseSettings):
         default=False, alias="ENABLE_EXPLICIT_CONTEXT_CACHE"
     )
     enable_model_armor: bool = Field(default=True, alias="ENABLE_MODEL_ARMOR")
+    enable_cloud_dlp: bool = Field(default=False, alias="ENABLE_CLOUD_DLP")
+    enable_async_memory: bool = Field(default=True, alias="ENABLE_ASYNC_MEMORY")
     enable_cloud_trace: bool = Field(default=False, alias="ENABLE_CLOUD_TRACE")
     enable_bq_analytics_plugin: bool = Field(default=False, alias="ENABLE_BQ_ANALYTICS_PLUGIN")
+    require_billing_api_token: bool = Field(default=True, alias="REQUIRE_BILLING_API_TOKEN")
 
     @field_validator("context_cache_ttl_seconds")
     @classmethod

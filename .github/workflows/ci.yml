@@ -1,0 +1,53 @@
+name: CI — Lint, Offline Tests, Terraform Validate & Leak Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install project and dev dependencies
+        run: uv sync --frozen
+
+      - name: Run Ruff linter
+        run: uv run ruff check .
+
+      - name: Run offline deterministic pytest suite ($0 LLM)
+        run: uv run pytest -v
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      - name: Validate Terraform configuration
+        run: |
+          terraform -chdir=deployment/terraform init -backend=false
+          terraform -chdir=deployment/terraform validate
+
+      - name: Static security & secret leak audit
+        run: |
+          if git grep -n -E "(PRIVATE KEY|AIza[0-9A-Za-z_-]{35}|/home/[a-zA-Z0-9_-]+/|service_account.*private_key_id)" -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Potential secret or local absolute path detected!"
+            exit 1
+          fi
+          echo "Leak audit passed (0 findings)."
+
