@@ -1,0 +1,5 @@
+# Copy to gitignored `terraform.tfvars` and supply your real GCP project ID.
+project_id      = "your-gcp-project-id"
+region          = "us-central1"
+container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/billing-agent-repo/billing-dispute-agent:v1"
+
